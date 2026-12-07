@@ -1,0 +1,33 @@
+# Despliegue de Vaultwarden en Fly.io para un equipo de 3 personas
+app = "infra-vaultwarden-team"
+primary_region = "iad"
+
+[build]
+  image = "vaultwarden/server:latest"
+
+[env]
+  DATA_FOLDER = "/data"
+  WEBSOCKET_ENABLED = "true"
+  SENDS_ALLOWED = "true"
+  INVITATIONS_ALLOWED = "true"
+  # Cambiar a "false" después de crear la cuenta inicial o usar invitaciones desde /admin
+  SIGNUPS_ALLOWED = "false"
+  SMTP_HOST = "smtp.office365.com"
+  SMTP_PORT = "587"
+  SMTP_SECURITY = "starttls"
+
+[[mounts]]
+  source = "vaultwarden_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 80
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

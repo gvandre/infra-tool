@@ -1,0 +1,61 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: infra-tools-pg18
+    restart: unless-stopped
+    ports:
+      - "${DB_EXPOSE_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${DB_NAME:-infra_tools}
+      POSTGRES_USER: ${DB_ADMIN_USER:-infra_admin}
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:-AdminLocalDevPass32Chars00000001}
+      APP_DB_PASSWORD: ${DB_PASSWORD:-AppLocalDevPass32Chars0000000002}
+      MIGRATION_DB_PASSWORD: ${DB_MIGRATION_PASSWORD:-MigLocalDevPass32Chars0000000003}
+    volumes:
+      # En PostgreSQL 18+ el volumen debe montarse en /var/lib/postgresql
+      - pg18_data:/var/lib/postgresql
+      - ./db:/opt/infra-db:ro
+      - ./docker/postgres-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_ADMIN_USER:-infra_admin} -d ${DB_NAME:-infra_tools}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Opcional (perfil "lab"): levanta Vaultwarden y SFTPGo locales para pruebas integrales
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: infra-tools-vaultwarden
+    profiles: ["lab"]
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    environment:
+      DOMAIN: "http://localhost:8080"
+      SIGNUPS_ALLOWED: "true"
+      SENDS_ALLOWED: "true"
+      WEBSOCKET_ENABLED: "true"
+    volumes:
+      - vw_data:/data
+
+  sftpgo:
+    image: drakkan/sftpgo:v2.6
+    container_name: infra-tools-sftpgo
+    profiles: ["lab"]
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+      - "2022:2022"
+    environment:
+      SFTPGO_HTTPD__BINDINGS__0__PORT: 8080
+      SFTPGO_DEFAULT_ADMIN_USERNAME: ${SFTPGO_ADMIN_USER:-admin}
+      SFTPGO_DEFAULT_ADMIN_PASSWORD: ${SFTPGO_ADMIN_PASSWORD:-SftpAdminLocalPass123}
+    volumes:
+      - sftpgo_data:/srv/sftpgo
+      - sftpgo_home:/var/lib/sftpgo
+
+volumes:
+  pg18_data:
+  vw_data:
+  sftpgo_data:
+  sftpgo_home:

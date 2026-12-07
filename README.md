@@ -5,6 +5,7 @@ Herramienta en Python (`uv` + `Typer` + `Pydantic`) diseñada para un equipo de 
 ## Capacidades actuales
 - **Resend Admin (`infra resend`)**: Crear API keys (`sending_access` / `full_access`), guardarlas cifradas en Vaultwarden, compartirlas y revocarlas; listar y verificar dominios.
 - **SFTPGo (`infra sftp`)**: Crear usuarios SFTP con contraseñas criptográficas de 32 caracteres, asignar cuotas, rotar claves y deshabilitar cuentas.
+- **Stalwart Mail Server (`infra stalwart`)**: Crear cuentas/buzones individuales vía JMAP Management API de Stalwart 0.16+ (`POST /jmap/` con Bearer Token o Basic Auth), listar cuentas, rotar contraseñas, habilitar/deshabilitar acceso y entregar credenciales mediante Vaultwarden + Bitwarden Send.
 - **Vaultwarden + Bitwarden Send (`infra send`)**: Guarda credenciales maestras en Colecciones de la Organización (para los 3 miembros internos) y genera enlaces efímeros cifrados E2EE (**Bitwarden Send**, 1–2 vistas, TTL 24–72h y `--pin` opcional) para clientes externos.
 - **Notificaciones por Outlook SMTP Relay**: Driver activo por defecto (`MAIL_DRIVER=outlook_smtp` con STARTTLS), con soporte listo para alternar a `MAIL_DRIVER=resend` o `MAIL_DRIVER=none` (modo laboratorio).
 - **Historial y Auditoría en PostgreSQL 18 (Docker) / Neon**: Implementa separación estricta de roles (`role_owner`, `role_dev`, `role_app` solo DML y `role_migration` para DDL) lista para pasar de Docker local a Neon PostgreSQL cambiando únicamente `.env`.
