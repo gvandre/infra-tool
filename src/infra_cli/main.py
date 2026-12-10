@@ -12,11 +12,13 @@ from infra_cli.config import Settings, get_settings
 from infra_cli.core.models import CliResponse, DeliveryReceipt, emit_response
 from infra_cli.core.orchestrator import DeliveryOrchestrator
 from infra_cli.core.secrets import generate_secret, parse_ttl_hours
-from infra_cli.notifiers.base import MailDeliveryError
+from infra_cli.notifiers.base import MailDeliveryError, build_external_send_email
 from infra_cli.notifiers.drivers import get_mail_notifier
+from infra_cli.providers.gcp_iam import GcpIamAdminClient, GcpProviderError
 from infra_cli.providers.resend_admin import ResendAdminClient, ResendProviderError
 from infra_cli.providers.sftpgo import SftpGoAdminClient, SftpGoProviderError
 from infra_cli.providers.stalwart import StalwartAdminClient, StalwartProviderError
+from infra_cli.providers.wasabi import WasabiIamClient, WasabiProviderError
 from infra_cli.vault.bw_client import BitwardenServeClient, VaultError
 
 app = typer.Typer(
@@ -29,7 +31,10 @@ resend_keys_app = typer.Typer(help="Gestión de API Keys en Resend.", no_args_is
 resend_domains_app = typer.Typer(help="Gestión de dominios en Resend.", no_args_is_help=True)
 sftp_app = typer.Typer(help="Administración de usuarios y accesos en SFTPGo.", no_args_is_help=True)
 stalwart_app = typer.Typer(help="Administración de cuentas y principals en Stalwart Mail Server.", no_args_is_help=True)
+wasabi_app = typer.Typer(help="Administración de usuarios y llaves IAM en Wasabi.", no_args_is_help=True)
+gcp_app = typer.Typer(help="Administración de Service Accounts y roles IAM en GCP.", no_args_is_help=True)
 send_app = typer.Typer(help="Envío seguro de credenciales existentes desde Vaultwarden.", no_args_is_help=True)
+vault_app = typer.Typer(help="Gestión directa de ítems en la bóveda de Bitwarden / Vaultwarden.", no_args_is_help=True)
 deliveries_app = typer.Typer(help="Historial y revocación de envíos de credenciales.", no_args_is_help=True)
 audit_app = typer.Typer(help="Bitácora general de auditoría en PostgreSQL.", no_args_is_help=True)
 
@@ -38,7 +43,10 @@ resend_app.add_typer(resend_domains_app, name="domains")
 app.add_typer(resend_app, name="resend")
 app.add_typer(sftp_app, name="sftp")
 app.add_typer(stalwart_app, name="stalwart")
+app.add_typer(wasabi_app, name="wasabi")
+app.add_typer(gcp_app, name="gcp")
 app.add_typer(send_app, name="send")
+app.add_typer(vault_app, name="vault")
 app.add_typer(deliveries_app, name="deliveries")
 app.add_typer(audit_app, name="audit")
 
@@ -1023,6 +1031,172 @@ def send_from_vault(
         _fail(rt, cmd, "VAULT_SHARE_FAILED", str(exc))
 
 
+@send_app.command("text")
+def send_text(
+    ctx: typer.Context,
+    title: str = typer.Option("Credenciales de acceso", "--title", help="Título visible del Bitwarden Send."),
+    text: str = typer.Option(..., "--text", help="Texto a compartir (usa '-' para leer desde stdin)."),
+    to_email: str | None = typer.Option(None, "--to", help="Correo opcional para enviar el enlace automáticamente."),
+    ttl: str = typer.Option("48h", "--ttl", help="Tiempo de vida del enlace (ej. 24h, 48h, 7d)."),
+    max_views: int = typer.Option(2, "--max-views", min=1, max=10, help="Máximo de vistas permitidas."),
+    pin: str | None = typer.Option(None, "--pin", help="Contraseña/PIN opcional para proteger el enlace."),
+) -> None:
+    """Crea un Bitwarden Send de texto efímero sin guardar un ítem en la bóveda."""
+    import sys
+
+    rt = _ctx(ctx)
+    cmd = "infra send text"
+    try:
+        ttl_hours = parse_ttl_hours(ttl)
+    except ValueError as exc:
+        _fail(rt, cmd, "INVALID_TTL", str(exc))
+        return
+
+    body_text = sys.stdin.read() if text == "-" else text
+    if not body_text.strip():
+        _fail(rt, cmd, "INVALID_INPUT", "El texto a enviar no puede estar vacío.")
+        return
+
+    if rt.dry_run:
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                dry_run=True,
+                data={
+                    "title": title,
+                    "to": to_email,
+                    "ttl_hours": ttl_hours,
+                    "max_views": max_views,
+                    "pin_protected": bool(pin),
+                },
+            ),
+            as_json=rt.as_json,
+        )
+        return
+
+    vault = BitwardenServeClient(rt.settings)
+    try:
+        send_res = vault.create_text_send(
+            title=title,
+            formatted_secret_text=SecretStr(body_text),
+            ttl_hours=ttl_hours,
+            max_views=max_views,
+            pin=SecretStr(pin) if pin else None,
+        )
+        mail_msg_id: str | None = None
+        if to_email:
+            mailer = get_mail_notifier(rt.settings)
+            mail_payload = build_external_send_email(
+                to_email=to_email,
+                service_label="Bitwarden Send",
+                resource_name=title,
+                send_url=send_res.access_url,
+                expires_at=send_res.expires_at,
+                max_views=send_res.max_views,
+                pin_protected=bool(pin),
+            )
+            mail_msg_id = mailer.send(mail_payload)
+
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                data={
+                    "send_id": send_res.send_id,
+                    "access_url": send_res.access_url.get_secret_value(),
+                    "expires_at": send_res.expires_at.isoformat(),
+                    "max_views": send_res.max_views,
+                    "pin_protected": bool(pin),
+                    "to": to_email,
+                    "mail_message_id": mail_msg_id,
+                    "mock_mode": send_res.mock_mode,
+                },
+            ),
+            as_json=rt.as_json,
+        )
+    except (VaultError, MailDeliveryError) as exc:
+        _fail(rt, cmd, "VAULT_SEND_FAILED", str(exc))
+
+
+@vault_app.command("save")
+def vault_save(
+    ctx: typer.Context,
+    name: str = typer.Option(..., "--name", help="Nombre del ítem en la bóveda."),
+    username: str = typer.Option(..., "--username", help="Usuario o identificador."),
+    password: str = typer.Option(..., "--password", help="Contraseña o secreto (usa '-' para leer desde stdin)."),
+    uri: str | None = typer.Option(None, "--uri", help="URL o endpoint asociado (opcional)."),
+    notes: str | None = typer.Option(None, "--notes", help="Notas adicionales (opcional)."),
+    folder: str | None = typer.Option(None, "--folder", help="Nombre o ruta del folder (ej. 'Clientes/Acme')."),
+    folder_id: str | None = typer.Option(None, "--folder-id", help="UUID del folder en Bitwarden (opcional)."),
+    collection_id: str | None = typer.Option(None, "--collection-id", help="ID de colección si se guarda en organización."),
+) -> None:
+    """Guarda una credencial (Login) en Bitwarden / Vaultwarden y devuelve su item_id."""
+    import sys
+
+    rt = _ctx(ctx)
+    cmd = "infra vault save"
+    raw_secret = sys.stdin.read().rstrip("\r\n") if password == "-" else password
+    if not raw_secret:
+        _fail(rt, cmd, "INVALID_INPUT", "La contraseña o secreto no puede estar vacía.")
+        return
+
+    if folder and folder_id:
+        _fail(rt, cmd, "INVALID_INPUT", "Usa --folder o --folder-id, no ambos a la vez.")
+        return
+
+    if rt.dry_run:
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                dry_run=True,
+                data={
+                    "name": name,
+                    "username": username,
+                    "uri": uri,
+                    "folder": folder,
+                    "folder_id": folder_id,
+                    "collection_id": collection_id,
+                },
+            ),
+            as_json=rt.as_json,
+        )
+        return
+
+    vault = BitwardenServeClient(rt.settings)
+    try:
+        resolved_folder_id = vault.resolve_folder_id(folder) if folder else folder_id
+        item_id = vault.store_credential_item(
+            name=name,
+            username=username,
+            secret=SecretStr(raw_secret),
+            uri=uri,
+            notes=notes,
+            collection_id=collection_id,
+            folder_id=resolved_folder_id,
+        )
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                data={
+                    "item_id": item_id,
+                    "name": name,
+                    "username": username,
+                    "uri": uri,
+                    "folder": folder,
+                    "folder_id": resolved_folder_id,
+                    "collection_id": collection_id,
+                    "mock_mode": rt.settings.bw_mock_mode,
+                },
+            ),
+            as_json=rt.as_json,
+        )
+    except VaultError as exc:
+        _fail(rt, cmd, "VAULT_SAVE_FAILED", str(exc))
+
+
 # ============================================================================
 # DELIVERIES HISTORY & REVOCATION
 # ============================================================================
@@ -1122,6 +1296,411 @@ def audit_list(
         emit_response(CliResponse(ok=True, command="infra audit list", data=rows), as_json=rt.as_json)
     except AuditDatabaseError as exc:
         _fail(rt, "infra audit list", "DB_QUERY_FAILED", str(exc))
+
+
+# ============================================================================
+# WASABI IAM COMMANDS
+# ============================================================================
+@wasabi_app.command("list-users")
+def wasabi_list_users(ctx: typer.Context) -> None:
+    """Lista usuarios IAM configurados en Wasabi."""
+    rt = _ctx(ctx)
+    client = WasabiIamClient(rt.settings)
+    try:
+        users = client.list_users()
+        emit_response(CliResponse(ok=True, command="infra wasabi list-users", data=users), as_json=rt.as_json)
+    except WasabiProviderError as exc:
+        _fail(rt, "infra wasabi list-users", "WASABI_LIST_FAILED", str(exc))
+
+
+@wasabi_app.command("create-user")
+def wasabi_create_user(
+    ctx: typer.Context,
+    username: str = typer.Option(..., "--username", help="Nombre del usuario IAM en Wasabi."),
+    to_email: str = typer.Option(..., "--to", help="Correo del destinatario que recibirá el Bitwarden Send."),
+    policy_arn: str | None = typer.Option(
+        None,
+        "--policy-arn",
+        help="ARN de política IAM a adjuntar (ej. arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess).",
+    ),
+    external: bool = typer.Option(True, "--external/--internal"),
+    ttl: str = typer.Option("48h", "--ttl"),
+    max_views: int = typer.Option(2, "--max-views", min=1, max=10),
+    pin: bool = typer.Option(False, "--pin"),
+) -> None:
+    """Crea usuario IAM + AccessKey en Wasabi, guarda en Vaultwarden y envía vía Bitwarden Send."""
+    rt = _ctx(ctx)
+    cmd = "infra wasabi create-user"
+    try:
+        ttl_hours = parse_ttl_hours(ttl)
+    except ValueError as exc:
+        _fail(rt, cmd, "INVALID_TTL", str(exc))
+        return
+
+    recipient_kind: Literal["external", "internal"] = "external" if external else "internal"
+    if rt.dry_run:
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                dry_run=True,
+                data={
+                    "provider": "wasabi",
+                    "action": "create",
+                    "resource_name": username,
+                    "policy_arn": policy_arn,
+                    "to": to_email,
+                    "recipient_kind": recipient_kind,
+                    "ttl_hours": ttl_hours,
+                    "pin_protected": pin,
+                    "actor": rt.actor,
+                },
+            ),
+            as_json=rt.as_json,
+        )
+        return
+
+    wasabi = WasabiIamClient(rt.settings)
+    vault = BitwardenServeClient(rt.settings)
+    mailer = get_mail_notifier(rt.settings)
+    audit = AuditRepository(rt.settings)
+    orch = DeliveryOrchestrator(settings=rt.settings, vault=vault, mailer=mailer, audit=audit)
+
+    try:
+        created = wasabi.create_user_with_key(username=username, policy_arn=policy_arn)
+        send_body = SecretStr(
+            f"Acceso Wasabi S3 / IAM\n"
+            f"Endpoint S3: https://s3.{rt.settings.wasabi_region}.wasabisys.com\n"
+            f"Usuario IAM: {created.username}\n"
+            f"Access Key ID: {created.access_key_id}\n"
+            f"Secret Access Key: {created.secret_access_key.get_secret_value()}\n"
+            + (f"Policy ARN: {created.policy_arn}\n" if created.policy_arn else "")
+        )
+        receipt = orch.store_and_deliver(
+            provider="wasabi",
+            service_label="Wasabi IAM",
+            action="create",
+            resource_name=created.username,
+            username_label=created.access_key_id,
+            secret_value=created.secret_access_key,
+            formatted_send_body=send_body,
+            recipient_email=to_email,
+            recipient_kind=recipient_kind,
+            ttl_hours=ttl_hours,
+            max_views=max_views,
+            use_pin=pin,
+            actor=rt.actor,
+            via_agent=rt.via_agent,
+            collection_id=rt.settings.bw_collection_wasabi_id,
+            uri=rt.settings.wasabi_iam_endpoint,
+            extra_metadata={"arn": created.arn, "policy_arn": created.policy_arn},
+        )
+        emit_response(CliResponse(ok=True, command=cmd, data=receipt), as_json=rt.as_json)
+    except (WasabiProviderError, VaultError, MailDeliveryError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "WASABI_CREATE_FAILED", str(exc))
+
+
+@wasabi_app.command("rotate-key")
+def wasabi_rotate_key(
+    ctx: typer.Context,
+    username: str = typer.Option(..., "--username", help="Usuario IAM existente en Wasabi."),
+    to_email: str = typer.Option(..., "--to", help="Correo del destinatario."),
+    external: bool = typer.Option(True, "--external/--internal"),
+    ttl: str = typer.Option("48h", "--ttl"),
+    max_views: int = typer.Option(2, "--max-views", min=1, max=10),
+    pin: bool = typer.Option(False, "--pin"),
+) -> None:
+    """Genera una nueva AccessKey en Wasabi y la entrega vía Bitwarden Send."""
+    rt = _ctx(ctx)
+    cmd = "infra wasabi rotate-key"
+    try:
+        ttl_hours = parse_ttl_hours(ttl)
+    except ValueError as exc:
+        _fail(rt, cmd, "INVALID_TTL", str(exc))
+        return
+
+    recipient_kind: Literal["external", "internal"] = "external" if external else "internal"
+    if rt.dry_run:
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                dry_run=True,
+                data={"provider": "wasabi", "action": "rotate", "resource_name": username, "to": to_email},
+            ),
+            as_json=rt.as_json,
+        )
+        return
+
+    wasabi = WasabiIamClient(rt.settings)
+    vault = BitwardenServeClient(rt.settings)
+    mailer = get_mail_notifier(rt.settings)
+    audit = AuditRepository(rt.settings)
+    orch = DeliveryOrchestrator(settings=rt.settings, vault=vault, mailer=mailer, audit=audit)
+
+    try:
+        key = wasabi.create_access_key(username)
+        send_body = SecretStr(
+            f"Nueva llave Wasabi IAM (Rotación)\n"
+            f"Usuario IAM: {key.username}\n"
+            f"Access Key ID: {key.access_key_id}\n"
+            f"Secret Access Key: {key.secret_access_key.get_secret_value()}\n"
+        )
+        receipt = orch.store_and_deliver(
+            provider="wasabi",
+            service_label="Wasabi IAM",
+            action="rotate",
+            resource_name=key.username,
+            username_label=key.access_key_id,
+            secret_value=key.secret_access_key,
+            formatted_send_body=send_body,
+            recipient_email=to_email,
+            recipient_kind=recipient_kind,
+            ttl_hours=ttl_hours,
+            max_views=max_views,
+            use_pin=pin,
+            actor=rt.actor,
+            via_agent=rt.via_agent,
+            collection_id=rt.settings.bw_collection_wasabi_id,
+            uri=rt.settings.wasabi_iam_endpoint,
+        )
+        emit_response(CliResponse(ok=True, command=cmd, data=receipt), as_json=rt.as_json)
+    except (WasabiProviderError, VaultError, MailDeliveryError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "WASABI_ROTATE_FAILED", str(exc))
+
+
+@wasabi_app.command("delete-user")
+def wasabi_delete_user(
+    ctx: typer.Context,
+    username: str = typer.Option(..., "--username", help="Usuario IAM a eliminar de Wasabi."),
+) -> None:
+    """Elimina un usuario IAM de Wasabi junto con sus llaves y políticas adjuntas."""
+    rt = _ctx(ctx)
+    cmd = "infra wasabi delete-user"
+    if rt.dry_run:
+        emit_response(
+            CliResponse(ok=True, command=cmd, dry_run=True, data={"username": username, "action": "delete"}),
+            as_json=rt.as_json,
+        )
+        return
+
+    wasabi = WasabiIamClient(rt.settings)
+    audit = AuditRepository(rt.settings)
+    try:
+        wasabi.delete_user(username)
+        audit.record_audit_event(
+            actor=rt.actor,
+            via_agent=rt.via_agent,
+            provider="wasabi",
+            operation="delete_user",
+            target=username,
+            result_status="ok",
+        )
+        emit_response(CliResponse(ok=True, command=cmd, data={"username": username, "deleted": True}), as_json=rt.as_json)
+    except (WasabiProviderError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "WASABI_DELETE_FAILED", str(exc))
+
+
+# ============================================================================
+# GCP IAM COMMANDS
+# ============================================================================
+@gcp_app.command("list-sas")
+def gcp_list_sas(
+    ctx: typer.Context,
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP (por defecto GCP_PROJECT_ID)."),
+) -> None:
+    """Lista las Service Accounts de un proyecto GCP."""
+    rt = _ctx(ctx)
+    client = GcpIamAdminClient(rt.settings)
+    try:
+        sas = client.list_service_accounts(project_id=project)
+        emit_response(CliResponse(ok=True, command="infra gcp list-sas", data=sas), as_json=rt.as_json)
+    except GcpProviderError as exc:
+        _fail(rt, "infra gcp list-sas", "GCP_LIST_FAILED", str(exc))
+
+
+@gcp_app.command("list-roles")
+def gcp_list_roles(
+    ctx: typer.Context,
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP."),
+) -> None:
+    """Lista los bindings de roles IAM de un proyecto GCP."""
+    rt = _ctx(ctx)
+    client = GcpIamAdminClient(rt.settings)
+    try:
+        bindings = client.list_project_bindings(project_id=project)
+        emit_response(CliResponse(ok=True, command="infra gcp list-roles", data=bindings), as_json=rt.as_json)
+    except GcpProviderError as exc:
+        _fail(rt, "infra gcp list-roles", "GCP_ROLES_FAILED", str(exc))
+
+
+@gcp_app.command("grant-role")
+def gcp_grant_role(
+    ctx: typer.Context,
+    member: str = typer.Option(..., "--member", help="Miembro IAM (ej. user:dev@empresa.com o serviceAccount:sa@proj.iam.gserviceaccount.com)."),
+    role: str = typer.Option(..., "--role", help="Rol IAM (ej. roles/storage.objectViewer)."),
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP."),
+) -> None:
+    """Asigna un rol IAM a un usuario o Service Account en un proyecto GCP."""
+    rt = _ctx(ctx)
+    cmd = "infra gcp grant-role"
+    if rt.dry_run:
+        emit_response(
+            CliResponse(ok=True, command=cmd, dry_run=True, data={"project": project or rt.settings.gcp_project_id, "member": member, "role": role}),
+            as_json=rt.as_json,
+        )
+        return
+
+    client = GcpIamAdminClient(rt.settings)
+    audit = AuditRepository(rt.settings)
+    try:
+        res = client.grant_project_role(member=member, role=role, project_id=project)
+        audit.record_audit_event(
+            actor=rt.actor,
+            via_agent=rt.via_agent,
+            provider="gcp",
+            operation="grant_role",
+            target=member,
+            result_status="ok",
+            details=res,
+        )
+        emit_response(CliResponse(ok=True, command=cmd, data=res), as_json=rt.as_json)
+    except (GcpProviderError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "GCP_GRANT_FAILED", str(exc))
+
+
+@gcp_app.command("create-sa")
+def gcp_create_sa(
+    ctx: typer.Context,
+    account_id: str = typer.Option(..., "--account-id", help="ID de la Service Account (6-30 chars, minúsculas/guiones)."),
+    to_email: str = typer.Option(..., "--to", help="Correo del destinatario que recibirá la llave JSON."),
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP (por defecto GCP_PROJECT_ID)."),
+    display_name: str | None = typer.Option(None, "--display-name", help="Nombre visible opcional."),
+    role: str | None = typer.Option(None, "--role", help="Rol IAM opcional a asignar (ej. roles/viewer)."),
+    external: bool = typer.Option(True, "--external/--internal"),
+    ttl: str = typer.Option("48h", "--ttl"),
+    max_views: int = typer.Option(2, "--max-views", min=1, max=10),
+    pin: bool = typer.Option(False, "--pin"),
+) -> None:
+    """Crea una Service Account en GCP + llave JSON, guarda en Vaultwarden y envía vía Bitwarden Send."""
+    rt = _ctx(ctx)
+    cmd = "infra gcp create-sa"
+    try:
+        ttl_hours = parse_ttl_hours(ttl)
+    except ValueError as exc:
+        _fail(rt, cmd, "INVALID_TTL", str(exc))
+        return
+
+    recipient_kind: Literal["external", "internal"] = "external" if external else "internal"
+    if rt.dry_run:
+        emit_response(
+            CliResponse(
+                ok=True,
+                command=cmd,
+                dry_run=True,
+                data={
+                    "provider": "gcp",
+                    "action": "create",
+                    "resource_name": account_id,
+                    "project": project or rt.settings.gcp_project_id,
+                    "role": role,
+                    "to": to_email,
+                    "recipient_kind": recipient_kind,
+                    "ttl_hours": ttl_hours,
+                },
+            ),
+            as_json=rt.as_json,
+        )
+        return
+
+    gcp = GcpIamAdminClient(rt.settings)
+    vault = BitwardenServeClient(rt.settings)
+    mailer = get_mail_notifier(rt.settings)
+    audit = AuditRepository(rt.settings)
+    orch = DeliveryOrchestrator(settings=rt.settings, vault=vault, mailer=mailer, audit=audit)
+
+    try:
+        created = gcp.create_service_account_with_key(
+            account_id=account_id,
+            display_name=display_name,
+            role=role,
+            project_id=project,
+        )
+        send_body = SecretStr(
+            f"GCP Service Account JSON Key\n"
+            f"Proyecto: {created.project_id}\n"
+            f"Service Account: {created.email}\n"
+            + (f"Rol IAM: {created.role}\n" if created.role else "")
+            + f"\n{created.key_json.get_secret_value()}\n"
+        )
+        receipt = orch.store_and_deliver(
+            provider="gcp",
+            service_label="GCP IAM",
+            action="create",
+            resource_name=created.email,
+            username_label=created.email,
+            secret_value=created.key_json,
+            formatted_send_body=send_body,
+            recipient_email=to_email,
+            recipient_kind=recipient_kind,
+            ttl_hours=ttl_hours,
+            max_views=max_views,
+            use_pin=pin,
+            actor=rt.actor,
+            via_agent=rt.via_agent,
+            collection_id=rt.settings.bw_collection_gcp_id,
+            uri=f"https://console.cloud.google.com/iam-admin/serviceaccounts?project={created.project_id}",
+            extra_metadata={"project_id": created.project_id, "key_id": created.key_id, "role": created.role},
+        )
+        emit_response(CliResponse(ok=True, command=cmd, data=receipt), as_json=rt.as_json)
+    except (GcpProviderError, VaultError, MailDeliveryError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "GCP_CREATE_SA_FAILED", str(exc))
+
+
+@gcp_app.command("disable-sa")
+def gcp_disable_sa(
+    ctx: typer.Context,
+    email: str = typer.Option(..., "--email", help="Email completo de la Service Account."),
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP."),
+) -> None:
+    """Deshabilita una Service Account en GCP."""
+    rt = _ctx(ctx)
+    cmd = "infra gcp disable-sa"
+    if rt.dry_run:
+        emit_response(CliResponse(ok=True, command=cmd, dry_run=True, data={"email": email, "enabled": False}), as_json=rt.as_json)
+        return
+
+    gcp = GcpIamAdminClient(rt.settings)
+    audit = AuditRepository(rt.settings)
+    try:
+        res = gcp.set_service_account_enabled(email=email, enabled=False, project_id=project)
+        audit.record_audit_event(actor=rt.actor, via_agent=rt.via_agent, provider="gcp", operation="disable_sa", target=email, result_status="ok")
+        emit_response(CliResponse(ok=True, command=cmd, data=res), as_json=rt.as_json)
+    except (GcpProviderError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "GCP_DISABLE_SA_FAILED", str(exc))
+
+
+@gcp_app.command("enable-sa")
+def gcp_enable_sa(
+    ctx: typer.Context,
+    email: str = typer.Option(..., "--email", help="Email completo de la Service Account."),
+    project: str | None = typer.Option(None, "--project", help="ID del proyecto GCP."),
+) -> None:
+    """Habilita una Service Account en GCP."""
+    rt = _ctx(ctx)
+    cmd = "infra gcp enable-sa"
+    if rt.dry_run:
+        emit_response(CliResponse(ok=True, command=cmd, dry_run=True, data={"email": email, "enabled": True}), as_json=rt.as_json)
+        return
+
+    gcp = GcpIamAdminClient(rt.settings)
+    audit = AuditRepository(rt.settings)
+    try:
+        res = gcp.set_service_account_enabled(email=email, enabled=True, project_id=project)
+        audit.record_audit_event(actor=rt.actor, via_agent=rt.via_agent, provider="gcp", operation="enable_sa", target=email, result_status="ok")
+        emit_response(CliResponse(ok=True, command=cmd, data=res), as_json=rt.as_json)
+    except (GcpProviderError, AuditDatabaseError) as exc:
+        _fail(rt, cmd, "GCP_ENABLE_SA_FAILED", str(exc))
 
 
 if __name__ == "__main__":

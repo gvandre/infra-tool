@@ -43,7 +43,7 @@ class DeliveryOrchestrator:
     def store_and_deliver(
         self,
         *,
-        provider: Literal["resend", "sftpgo", "stalwart", "vault", "fly", "custom"],
+        provider: Literal["resend", "sftpgo", "stalwart", "wasabi", "gcp", "vault", "fly", "custom"],
         service_label: str,
         action: Literal["create", "rotate", "share"],
         resource_name: str,

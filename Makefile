@@ -21,6 +21,7 @@ AGENT          ?= 0
 LIMIT          ?= 25
 PROVIDER       ?=
 SERVICE        ?=
+GCP_PROJECT    ?=
 DB_ROLE        ?= role_app
 BW_HOST        ?= 127.0.0.1
 BW_PORT        ?= 8087
@@ -32,7 +33,8 @@ CLI_FLAGS      := $(if $(filter 1 true yes,$(JSON)),--json,) \
 .PHONY: help env venv install setup test check clean \
         db-up db-down lab-up lab-down lab-reset ps logs \
         db-shell db-migrate db-provision-neon \
-        status status-json deliveries audit bw-serve deploy-vaultwarden
+        status status-json deliveries audit bw-serve deploy-vaultwarden \
+        wasabi-users gcp-sas gcp-roles
 
 ##@ Entorno y Desarrollo
 
@@ -169,6 +171,15 @@ deliveries: ## Consulta historial de envíos (opcional: LIMIT=20 PROVIDER=sftpgo
 
 audit: ## Consulta bitácora de auditoría (opcional: LIMIT=25 PROVIDER=resend JSON=1)
 	@$(INFRA) $(CLI_FLAGS) audit list --limit $(LIMIT) $(if $(PROVIDER),--provider $(PROVIDER),)
+
+wasabi-users: ## Lista usuarios IAM en Wasabi (soporta JSON=1)
+	@$(INFRA) $(CLI_FLAGS) wasabi list-users
+
+gcp-sas: ## Lista Service Accounts en GCP (opcional: GCP_PROJECT=mi-proyecto JSON=1)
+	@$(INFRA) $(CLI_FLAGS) gcp list-sas $(if $(GCP_PROJECT),--project $(GCP_PROJECT),)
+
+gcp-roles: ## Lista roles IAM del proyecto GCP (opcional: GCP_PROJECT=mi-proyecto JSON=1)
+	@$(INFRA) $(CLI_FLAGS) gcp list-roles $(if $(GCP_PROJECT),--project $(GCP_PROJECT),)
 
 bw-serve: ## Inicia `bw serve` en localhost (requiere sesión activa en BW_SESSION)
 	@if ! command -v bw >/dev/null 2>&1; then \

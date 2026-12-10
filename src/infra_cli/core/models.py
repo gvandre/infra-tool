@@ -18,7 +18,7 @@ class DeliveryReceipt(BaseModel):
 
     delivery_id: UUID
     status: Literal["sent", "failed", "revoked", "dry_run"]
-    provider: Literal["resend", "sftpgo", "stalwart", "vault", "fly", "custom"]
+    provider: Literal["resend", "sftpgo", "stalwart", "wasabi", "gcp", "vault", "fly", "custom"]
     action: Literal["create", "rotate", "share", "revoke"]
     resource_name: str
     recipient_email: str

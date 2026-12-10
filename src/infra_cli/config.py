@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     bw_collection_sftpgo_id: str | None = Field(default=None, alias="BW_COLLECTION_SFTPGO_ID")
     bw_collection_resend_id: str | None = Field(default=None, alias="BW_COLLECTION_RESEND_ID")
     bw_collection_stalwart_id: str | None = Field(default=None, alias="BW_COLLECTION_STALWART_ID")
+    bw_collection_wasabi_id: str | None = Field(default=None, alias="BW_COLLECTION_WASABI_ID")
+    bw_collection_gcp_id: str | None = Field(default=None, alias="BW_COLLECTION_GCP_ID")
 
     # Correo de notificación (Outlook SMTP Relay por defecto)
     mail_driver: Literal["outlook_smtp", "resend", "none"] = Field(
@@ -73,6 +75,16 @@ class Settings(BaseSettings):
     stalwart_api_token: SecretStr | None = Field(default=None, alias="STALWART_API_TOKEN")
     stalwart_admin_user: str | None = Field(default=None, alias="STALWART_ADMIN_USER")
     stalwart_admin_password: SecretStr | None = Field(default=None, alias="STALWART_ADMIN_PASSWORD")
+
+    # Wasabi IAM (S3-compatible IAM API con SigV4)
+    wasabi_access_key_id: SecretStr | None = Field(default=None, alias="WASABI_ACCESS_KEY_ID")
+    wasabi_secret_access_key: SecretStr | None = Field(default=None, alias="WASABI_SECRET_ACCESS_KEY")
+    wasabi_iam_endpoint: str = Field(default="https://iam.wasabisys.com", alias="WASABI_IAM_ENDPOINT")
+    wasabi_region: str = Field(default="us-east-1", alias="WASABI_REGION")
+
+    # GCP IAM & Resource Manager
+    gcp_project_id: str | None = Field(default=None, alias="GCP_PROJECT_ID")
+    gcp_access_token: SecretStr | None = Field(default=None, alias="GCP_ACCESS_TOKEN")
 
     @property
     def effective_database_url(self) -> str:

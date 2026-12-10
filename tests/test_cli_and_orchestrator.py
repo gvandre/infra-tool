@@ -134,7 +134,7 @@ def test_cli_dry_run_json_for_agents() -> None:
             "--pin",
         ],
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.stdout
     payload = json.loads(result.stdout)
     assert payload["ok"] is True
     assert payload["dry_run"] is True
@@ -160,3 +160,151 @@ def test_external_email_escapes_html() -> None:
     html_out = mail.html_body.get_secret_value()
     assert "<script>" not in html_out
     assert "&lt;script&gt;" in html_out
+
+
+def test_bw_serve_autostart_spawns_when_session_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    import infra_cli.vault.bw_client as bw_mod
+
+    calls: list[list[str]] = []
+    status_checks = 0
+
+    class FakeResponse:
+        def __init__(self, ok: bool) -> None:
+            self.is_success = ok
+
+    class FakeClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def get(self, path: str) -> FakeResponse:
+            nonlocal status_checks
+            assert path == "/status"
+            status_checks += 1
+            if status_checks == 1:
+                raise httpx.ConnectError("not running yet")
+            return FakeResponse(True)
+
+    def fake_popen(cmd: list[str], **_: Any) -> None:
+        calls.append(cmd)
+
+    monkeypatch.setenv("BW_SESSION", "dummy-session-token")
+    monkeypatch.setattr(bw_mod.shutil, "which", lambda name: "/usr/local/bin/bw" if name == "bw" else None)
+    monkeypatch.setattr(bw_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(bw_mod.httpx, "Client", FakeClient)
+
+    settings = Settings(BW_MOCK_MODE=False, BW_SERVE_URL="http://127.0.0.1:8087")
+    vault = BitwardenServeClient(settings)
+    vault._ensure_serve_running()
+
+    assert calls == [["/usr/local/bin/bw", "serve", "--hostname", "127.0.0.1", "--port", "8087"]]
+
+
+def test_bw_serve_autostart_skips_without_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    import infra_cli.vault.bw_client as bw_mod
+
+    calls: list[list[str]] = []
+
+    class FakeClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def get(self, path: str) -> Any:
+            raise httpx.ConnectError("not running")
+
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    monkeypatch.setattr(bw_mod.subprocess, "Popen", lambda cmd, **_: calls.append(cmd))
+    monkeypatch.setattr(bw_mod.httpx, "Client", FakeClient)
+
+    settings = Settings(BW_MOCK_MODE=False, BW_SERVE_URL="http://127.0.0.1:8087")
+    vault = BitwardenServeClient(settings)
+    vault._ensure_serve_running()
+
+    assert calls == []
+
+
+def test_cli_send_text_mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from infra_cli.config import get_settings
+
+    monkeypatch.setenv("BW_MOCK_MODE", "true")
+    monkeypatch.setenv("MAIL_DRIVER", "none")
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "send",
+                "text",
+                "--title",
+                "Acceso temporal usuario",
+                "--text",
+                "Usuario: juan\nClave: TempPass123",
+                "--ttl",
+                "24h",
+                "--max-views",
+                "1",
+            ],
+        )
+        assert result.exit_code == 0, result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is True
+        assert payload["command"] == "infra send text"
+        assert payload["data"]["access_url"].startswith("http")
+        assert "/#/send/" in payload["data"]["access_url"]
+        assert payload["data"]["max_views"] == 1
+        assert payload["data"]["mock_mode"] is True
+    finally:
+        get_settings.cache_clear()
+
+
+def test_cli_vault_save_mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from infra_cli.config import get_settings
+
+    monkeypatch.setenv("BW_MOCK_MODE", "true")
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "vault",
+                "save",
+                "--name",
+                "Portal Cliente X",
+                "--username",
+                "admin_x",
+                "--password",
+                "SecretPassword123!",
+                "--uri",
+                "https://portal.ejemplo.com",
+                "--folder",
+                "Clientes/Acme",
+            ],
+        )
+        assert result.exit_code == 0, result.stdout
+        assert "SecretPassword123!" not in result.stdout
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is True
+        assert payload["command"] == "infra vault save"
+        assert payload["data"]["item_id"].startswith("mock-item-")
+        assert payload["data"]["name"] == "Portal Cliente X"
+        assert payload["data"]["username"] == "admin_x"
+        assert payload["data"]["folder"] == "Clientes/Acme"
+        assert payload["data"]["folder_id"].startswith("mock-folder-")
+        assert payload["data"]["mock_mode"] is True
+    finally:
+        get_settings.cache_clear()

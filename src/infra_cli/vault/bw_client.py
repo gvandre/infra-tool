@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import os
+import shutil
+import subprocess
+import time
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -37,6 +42,44 @@ class BitwardenServeClient:
         self._mock = settings.bw_mock_mode
         self._timeout = timeout
 
+    def _ensure_serve_running(self) -> None:
+        """Arranca `bw serve` en segundo plano si apunta a localhost y hay BW_SESSION."""
+        try:
+            with httpx.Client(base_url=self._base_url, timeout=1.0) as client:
+                if client.get("/status").is_success:
+                    return
+        except httpx.HTTPError:
+            pass
+
+        parsed = urlparse(self._base_url)
+        host = parsed.hostname or ""
+        if host not in {"127.0.0.1", "localhost"}:
+            return
+        if not os.environ.get("BW_SESSION"):
+            return
+        bw_bin = shutil.which("bw")
+        if not bw_bin:
+            return
+
+        port = str(parsed.port or 8087)
+        subprocess.Popen(
+            [bw_bin, "serve", "--hostname", host, "--port", port],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with httpx.Client(base_url=self._base_url, timeout=1.0) as client:
+                    if client.get("/status").is_success:
+                        return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.25)
+
     def status(self) -> dict[str, Any]:
         if self._mock:
             return {
@@ -44,6 +87,7 @@ class BitwardenServeClient:
                 "serverUrl": self._public_url,
                 "mock_mode": True,
             }
+        self._ensure_serve_running()
         try:
             with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
                 res = client.get("/status")
@@ -55,6 +99,28 @@ class BitwardenServeClient:
                 f"No se pudo conectar con `bw serve` en {self._base_url}: {exc}"
             ) from exc
 
+    def resolve_folder_id(self, folder_name: str) -> str:
+        """Busca el ID de un folder (o sub-folder tipo 'Padre/Hijo') por nombre exacto."""
+        if self._mock:
+            return f"mock-folder-{uuid4().hex[:8]}"
+
+        self._ensure_serve_running()
+        try:
+            with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
+                res = client.get("/list/object/folders")
+                res.raise_for_status()
+                items = res.json().get("data", {}).get("data", [])
+                for folder in items:
+                    if folder.get("name") == folder_name and folder.get("id"):
+                        return str(folder["id"])
+        except httpx.HTTPError as exc:
+            raise VaultError(f"Error consultando folders en Bitwarden: {exc}") from exc
+
+        raise VaultError(
+            f"No se encontró el folder '{folder_name}' en Bitwarden. "
+            "Verifica el nombre exacto (ej. 'Carpeta/Subcarpeta') o usa --folder-id."
+        )
+
     def store_credential_item(
         self,
         *,
@@ -64,14 +130,18 @@ class BitwardenServeClient:
         uri: str | None = None,
         notes: str | None = None,
         collection_id: str | None = None,
+        folder_id: str | None = None,
     ) -> str:
         """Guarda o registra una credencial maestra en Vaultwarden y devuelve su item_id."""
         if self._mock:
             return f"mock-item-{uuid4().hex[:12]}"
 
+        self._ensure_serve_running()
+
         item_body: dict[str, Any] = {
             "organizationId": self._settings.bw_org_id or None,
             "collectionIds": [collection_id] if collection_id else [],
+            "folderId": folder_id,
             "type": 1,  # Login item
             "name": name,
             "notes": notes or "Gestionado automáticamente por infra-tools CLI.",
@@ -97,6 +167,8 @@ class BitwardenServeClient:
         """Recupera (name, username, secret) en memoria desde un item_id existente."""
         if self._mock:
             return (f"Mock Item {item_id}", "mock_user", SecretStr("MockSecretValue32Chars0000000001"))
+
+        self._ensure_serve_running()
 
         try:
             with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
@@ -139,6 +211,8 @@ class BitwardenServeClient:
                 mock_mode=True,
             )
 
+        self._ensure_serve_running()
+
         payload: dict[str, Any] = {
             "name": title,
             "notes": "Generado por infra-tools",
@@ -178,6 +252,7 @@ class BitwardenServeClient:
         """Elimina inmediatamente un Bitwarden Send activo."""
         if self._mock or send_id.startswith("mock-send-"):
             return
+        self._ensure_serve_running()
         try:
             with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
                 res = client.delete(f"/object/send/{send_id}")
